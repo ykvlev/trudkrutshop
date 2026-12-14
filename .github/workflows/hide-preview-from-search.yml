@@ -1,0 +1,281 @@
+name: Hide Vercel preview from search
+on:
+  push:
+    branches: [codex/hide-vercel-preview-from-search]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: delivery-production
+  cancel-in-progress: false
+jobs:
+  build-test-package:
+    runs-on: ubuntu-latest
+    env:
+      DATABASE_URL: postgresql://tksh:tksh@localhost:5432/tksh_test?schema=public
+      TEST_DATABASE_URL: postgresql://tksh:tksh@localhost:5432/tksh_test?schema=public
+      DATA_SOURCE: mock
+      NEXT_EXPERIMENTAL_FUNCTION_BUNDLING: '1'
+      VERCEL_ORG_ID: ${{ vars.VERCEL_ORG_ID }}
+      VERCEL_PROJECT_ID: ${{ vars.VERCEL_PROJECT_ID }}
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: tksh
+          POSTGRES_PASSWORD: tksh
+          POSTGRES_DB: tksh_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U tksh"
+          --health-interval 10s --health-timeout 5s --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Restore the currently published source without unrelated changes
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+        run: |
+          node --input-type=module <<'NODE'
+          import fs from 'node:fs/promises';
+          import path from 'node:path';
+          import { createHash } from 'node:crypto';
+          const team = `teamId=${encodeURIComponent(process.env.VERCEL_ORG_ID)}`;
+          const sourceDeployment = 'dpl_BL7xM42Dkr9fiSUSkHxJiNjXdwoM';
+          async function api(endpoint) {
+            for (let attempt = 0; attempt < 6; attempt++) {
+              const r = await fetch(`https://api.vercel.com${endpoint}?${team}`, { headers: { Authorization: `Bearer ${process.env.VERCEL_TOKEN}` } });
+              if (r.status === 429) { await new Promise(resolve => setTimeout(resolve, 15000)); continue; }
+              if (!r.ok) throw new Error(`Cannot read deployed source: HTTP ${r.status}`);
+              return r.json();
+            }
+            throw new Error('Source API rate limit');
+          }
+          const alias = await api('/v4/aliases/trudkrutshop.vercel.app');
+          if ((alias.deploymentId ?? alias.deployment?.id) !== sourceDeployment) throw new Error('Production changed: review the new source before rebuilding');
+          const tree = await api(`/v6/deployments/${sourceDeployment}/files`);
+          if (tree.length !== 1 || tree[0].type !== 'directory') throw new Error('Unexpected deployment source tree');
+          const allowed = name => /^(src|public|prisma|scripts)\//.test(name) || ['package.json','package-lock.json','next.config.ts','next-env.d.ts','tsconfig.json','eslint.config.mjs','postcss.config.mjs','.npmrc','vitest.config.ts','vitest.integration.config.ts','vercel.json'].includes(name);
+          const files = [];
+          function walk(entries, prefix = '') {
+            for (const entry of entries) {
+              const name = prefix + entry.name;
+              if (name.includes('..') || path.isAbsolute(name)) throw new Error('Unsafe source path');
+              if (entry.type === 'directory') walk(entry.children ?? [], name + '/');
+              else if (entry.type === 'file' && allowed(name)) files.push({ name, uid: entry.uid });
+            }
+          }
+          walk(tree[0].children);
+          await fs.mkdir('.live-source', { recursive: true });
+          let cursor = 0;
+          await Promise.all(Array.from({ length: 3 }, async () => {
+            while (cursor < files.length) {
+              const { name, uid } = files[cursor++];
+              let content = await fs.readFile(name).catch(() => null);
+              if (!content || createHash('sha1').update(content).digest('hex') !== uid) {
+                const result = await api(`/v8/deployments/${sourceDeployment}/files/${uid}`);
+                content = Buffer.from(result.data, 'base64');
+                if (createHash('sha1').update(content).digest('hex') !== uid) throw new Error('Source digest mismatch');
+              }
+              await fs.mkdir(path.dirname('.live-source/' + name), { recursive: true });
+              await fs.writeFile('.live-source/' + name, content);
+            }
+          }));
+          for (const dir of ['src','public','prisma','scripts']) await fs.rm(dir, { recursive: true, force: true });
+          await fs.cp('.live-source', '.', { recursive: true });
+          await fs.rm('.live-source', { recursive: true });
+          const config = await fs.readFile('next.config.ts', 'utf8');
+          const marker = 'return [{ source: "/:path*", headers: securityHeaders }];';
+          if (!config.includes(marker)) throw new Error('Unexpected headers configuration');
+          await fs.writeFile('next.config.ts', config.replace(marker, 'return [{ source: "/:path*", headers: [...securityHeaders, { key: "X-Robots-Tag", value: "noindex, nofollow, noarchive" }] }];'));
+          console.log(`Restored ${files.length} verified source files from ${sourceDeployment}; added noindex only`);
+          NODE
+      - name: Dependencies
+        run: |
+          npm ci --include=optional
+          npm install --no-save --package-lock=false @rollup/rollup-linux-x64-gnu@4.63.0
+      - name: Validate schema
+        run: npx prisma validate
+      - name: Build (pull requests)
+        if: github.event_name == 'pull_request'
+        run: npm run build
+      - name: Install Vercel CLI
+        if: github.event_name != 'pull_request'
+        run: npm install --global vercel@63.1.2
+      - name: Build deployable artifact
+        if: github.event_name != 'pull_request'
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+        run: |
+          node --input-type=module <<'NODE'
+          import { randomBytes } from 'node:crypto';
+          const { VERCEL_TOKEN, VERCEL_ORG_ID, VERCEL_PROJECT_ID } = process.env;
+          const url = `https://api.vercel.com/v10/projects/${VERCEL_PROJECT_ID}/env?teamId=${encodeURIComponent(VERCEL_ORG_ID)}`;
+          const headers = { Authorization: `Bearer ${VERCEL_TOKEN}`, 'Content-Type': 'application/json' };
+          const response = await fetch(url, { headers });
+          if (!response.ok) throw new Error(`Cannot inspect session configuration: HTTP ${response.status}`);
+          const { envs } = await response.json();
+          const configured = envs.some((env) => env.key === 'AUTH_SECRET' && env.target?.includes('production'));
+          if (!configured) {
+            const created = await fetch(url, {
+              method: 'POST', headers,
+              body: JSON.stringify({ key: 'AUTH_SECRET', value: randomBytes(32).toString('hex'), type: 'encrypted', target: ['production'] }),
+            });
+            if (!created.ok) throw new Error(`Cannot configure session signing: HTTP ${created.status}`);
+            const result = await created.json();
+            if (result.failed?.length) throw new Error('Session configuration was rejected');
+            console.log('Configured production session signing secret');
+          }
+          NODE
+          vercel pull --yes --environment=production --token="$VERCEL_TOKEN"
+          node --env-file=.vercel/.env.production.local -e 'if (!process.env.AUTH_SECRET || process.env.AUTH_SECRET.length < 16) throw new Error("Production AUTH_SECRET is missing or too short")'
+          vercel build --prod --token="$VERCEL_TOKEN"
+      - name: Test code
+        run: |
+          npm run lint
+          npm run typecheck
+          npm test
+      - name: Test database
+        run: |
+          npx prisma db push
+          npm run db:seed
+          npm run test:integration
+      - name: Package
+        if: github.event_name != 'pull_request'
+        run: |
+          node scripts/package-release.mjs
+          tar --dereference --null -czf release.tar.gz -T release-files.txt
+          sha256sum release.tar.gz > release.tar.gz.sha256
+      - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request'
+        with:
+          name: release
+          path: |
+            release.tar.gz
+            release.tar.gz.sha256
+          retention-days: 7
+  registry:
+    needs: build-test-package
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      reference: ${{ steps.publish.outputs.reference }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+      - uses: oras-project/setup-oras@v1
+        with:
+          version: 1.2.3
+      - name: Publish immutable release
+        id: publish
+        env:
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$REGISTRY_TOKEN" | oras login ghcr.io --username "${{ github.actor }}" --password-stdin
+          IMAGE="ghcr.io/${{ github.repository }}/web-release"
+          oras push "$IMAGE:${{ github.sha }}" --annotation "org.opencontainers.image.source=https://github.com/${{ github.repository }}" release.tar.gz:application/gzip release.tar.gz.sha256:text/plain
+          DIGEST=$(oras resolve "$IMAGE:${{ github.sha }}")
+          echo "reference=$IMAGE@$DIGEST" >> "$GITHUB_OUTPUT"
+  staging:
+    needs: registry
+    runs-on: ubuntu-latest
+    environment:
+      name: staging
+      url: ${{ steps.deploy.outputs.url }}
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      url: ${{ steps.deploy.outputs.url }}
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: oras-project/setup-oras@v1
+        with:
+          version: 1.2.3
+      - name: Pull verified artifact
+        env:
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$REGISTRY_TOKEN" | oras login ghcr.io --username "${{ github.actor }}" --password-stdin
+          oras pull '${{ needs.registry.outputs.reference }}'
+          sha256sum -c release.tar.gz.sha256
+          tar -xzf release.tar.gz
+          npm install --global vercel@63.1.2
+      - name: Deploy to staging without changing production domain
+        id: deploy
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+        run: |
+          URL=$(vercel deploy --prebuilt --prod --skip-domain --env DATA_SOURCE=mock --yes --token="$VERCEL_TOKEN")
+          echo "url=$URL" >> "$GITHUB_OUTPUT"
+          echo "Staging: $URL" >> "$GITHUB_STEP_SUMMARY"
+      - name: Smoke tests on staging
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          DEPLOYMENT: ${{ steps.deploy.outputs.url }}
+        run: |
+          for ROUTE in / /catalog /sertifikat; do
+            vercel curl "$ROUTE" --deployment "$DEPLOYMENT" -- --fail --retry 3 --retry-delay 5 --output /tmp/page.html
+            test -s /tmp/page.html
+          done
+          grep -q 'tks-cert-title' /tmp/page.html
+          vercel curl / --deployment "$DEPLOYMENT" -- --fail --dump-header /tmp/headers.txt --output /dev/null
+          grep -qi '^x-robots-tag:.*noindex' /tmp/headers.txt
+  production:
+    needs: staging
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: https://trudkrutshop.vercel.app
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Promote tested deployment
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ vars.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ vars.VERCEL_PROJECT_ID }}
+          DEPLOYMENT: ${{ needs.staging.outputs.url }}
+        run: |
+          node --input-type=module <<'NODE'
+          const { VERCEL_TOKEN, VERCEL_ORG_ID, VERCEL_PROJECT_ID, DEPLOYMENT } = process.env;
+          const team = `teamId=${encodeURIComponent(VERCEL_ORG_ID)}`;
+          async function api(path, options = {}) {
+            const response = await fetch(`https://api.vercel.com${path}?${team}`, {
+              ...options,
+              headers: { Authorization: `Bearer ${VERCEL_TOKEN}`, 'Content-Type': 'application/json' },
+            });
+            if (!response.ok) throw new Error(`Vercel API ${response.status}: ${await response.text()}`);
+            const body = await response.text();
+            return body ? JSON.parse(body) : null;
+          }
+          const deployment = await api(`/v13/deployments/${new URL(DEPLOYMENT).hostname}`);
+          if (deployment.projectId !== VERCEL_PROJECT_ID || deployment.target !== 'production' || deployment.readyState !== 'READY') {
+            throw new Error('Expected a ready production deployment of this project');
+          }
+          const current = await api('/v4/aliases/trudkrutshop.vercel.app');
+          if ((current.deploymentId ?? current.deployment?.id) !== 'dpl_BL7xM42Dkr9fiSUSkHxJiNjXdwoM') throw new Error('Production changed during build');
+          await api(`/v10/projects/${VERCEL_PROJECT_ID}/promote/${deployment.id}`, { method: 'POST', body: '{}' });
+          for (let attempt = 0; attempt < 36; attempt++) {
+            const alias = await api('/v4/aliases/trudkrutshop.vercel.app');
+            if ((alias.deploymentId ?? alias.deployment?.id) === deployment.id) {
+              console.log(`Production domain now serves verified deployment ${deployment.id}`);
+              process.exit(0);
+            }
+            await new Promise((resolve) => setTimeout(resolve, 5000));
+          }
+          throw new Error('Production domain did not switch to the verified deployment in time');
+          NODE
+          curl --fail --retry 3 https://trudkrutshop.vercel.app/sertifikat -D /tmp/production-headers.txt -o /tmp/production.html
+          grep -q 'tks-cert-title' /tmp/production.html
+          grep -qi '^x-robots-tag:.*noindex' /tmp/production-headers.txt
+          echo 'Production: https://trudkrutshop.vercel.app' >> "$GITHUB_STEP_SUMMARY"
