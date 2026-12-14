@@ -56,7 +56,8 @@ jobs:
           const alias = await api('/v4/aliases/trudkrutshop.vercel.app');
           if ((alias.deploymentId ?? alias.deployment?.id) !== sourceDeployment) throw new Error('Production changed: review the new source before rebuilding');
           const tree = await api(`/v6/deployments/${sourceDeployment}/files`);
-          if (tree.length !== 1 || tree[0].type !== 'directory') throw new Error('Unexpected deployment source tree');
+          const source = tree.find(entry => entry.name === 'src' && entry.type === 'directory');
+          if (!source?.children?.some(entry => entry.name === 'next.config.ts')) throw new Error('Unexpected deployment source tree');
           const allowed = name => /^(src|public|prisma|scripts)\//.test(name) || ['package.json','package-lock.json','next.config.ts','next-env.d.ts','tsconfig.json','eslint.config.mjs','postcss.config.mjs','.npmrc','vitest.config.ts','vitest.integration.config.ts','vercel.json'].includes(name);
           const files = [];
           function walk(entries, prefix = '') {
@@ -67,7 +68,7 @@ jobs:
               else if (entry.type === 'file' && allowed(name)) files.push({ name, uid: entry.uid });
             }
           }
-          walk(tree[0].children);
+          walk(source.children);
           await fs.mkdir('.live-source', { recursive: true });
           let cursor = 0;
           await Promise.all(Array.from({ length: 3 }, async () => {
