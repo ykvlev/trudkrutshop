@@ -63,7 +63,7 @@ jobs:
           function walk(entries, prefix = '') {
             for (const entry of entries) {
               const name = prefix + entry.name;
-              if (name.includes('..') || path.isAbsolute(name)) throw new Error('Unsafe source path');
+              if (name.split('/').includes('..') || path.isAbsolute(name)) throw new Error('Unsafe source path');
               if (entry.type === 'directory') walk(entry.children ?? [], name + '/');
               else if (entry.type === 'file' && allowed(name)) files.push({ name, uid: entry.uid });
             }
